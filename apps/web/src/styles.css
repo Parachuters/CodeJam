@@ -593,7 +593,8 @@ textarea:focus {
   border-radius: 17px;
   overflow: hidden;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  /* topbar, messages, trace panel, snapshot panel, composer */
+  grid-template-rows: auto minmax(0, 1fr) auto auto auto;
 }
 
 .playground-topbar {
@@ -824,10 +825,225 @@ textarea:focus {
   font-size: 11px;
 }
 
+/* Collapsed panels keep the conversation readable; evidence is one click away. */
+.panel-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  border: none;
+  background: none;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+
+.panel-toggle strong {
+  font-size: 12px;
+}
+
+.panel-caret {
+  flex: 0 0 auto;
+  color: #8c8d85;
+  font-size: 10px;
+  transition: transform 0.15s ease;
+}
+
+.panel-caret.open {
+  transform: rotate(90deg);
+}
+
+.panel-summary {
+  color: #8c8d85;
+  font-size: 9px;
+}
+
+.trace-panel {
+  border-top: 1px solid #e1dfd8;
+  background: #fbfaf7;
+  padding: 9px max(22px, calc((100% - 880px) / 2));
+}
+
+.trace-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.trace-list {
+  margin-top: 9px;
+}
+
+.trace-heading-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.trace-heading-meta code {
+  color: #8b8c84;
+  font-size: 9px;
+}
+
+.trace-filter {
+  border: 1px solid #ddd9cd;
+  border-radius: 999px;
+  background: white;
+  padding: 4px 10px;
+  color: #6c6d66;
+  font-size: 9px;
+  cursor: pointer;
+}
+
+.trace-filter.active {
+  border-color: var(--purple);
+  background: var(--purple-soft);
+  color: var(--purple-dark);
+}
+
+.trace-list {
+  display: grid;
+  gap: 5px;
+  max-height: 230px;
+  overflow-y: auto;
+}
+
+.trace-span {
+  border: 1px solid #e3e1da;
+  border-radius: 8px;
+  background: white;
+  padding: 6px 9px;
+}
+
+.trace-span.trace-failed {
+  border-color: #e7c3c3;
+  background: #fdf4f3;
+}
+
+.trace-span.trace-running {
+  border-style: dashed;
+}
+
+.trace-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  border: none;
+  background: none;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.trace-row:disabled {
+  cursor: default;
+}
+
+.trace-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #c8c8c0;
+}
+
+.trace-dot-completed {
+  background: var(--green);
+}
+
+.trace-dot-failed {
+  background: var(--red);
+}
+
+.trace-dot-running {
+  background: var(--purple);
+}
+
+.trace-type {
+  flex: 0 0 auto;
+  border-radius: 999px;
+  padding: 3px 7px;
+  background: #eeeeea;
+  color: #6c6d66;
+  font-size: 9px;
+  text-transform: capitalize;
+}
+
+.trace-name {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-usage,
+.trace-duration {
+  flex: 0 0 auto;
+  color: #8c8d85;
+  font-size: 9px;
+}
+
+.trace-error {
+  margin: 6px 0 0;
+  border-left: 2px solid var(--red);
+  padding: 5px 9px;
+  color: #9e4545;
+  font-size: 10px;
+  word-break: break-word;
+}
+
+.trace-notice {
+  margin: 6px 0 0;
+  border-left: 2px solid #d8a13f;
+  padding: 5px 9px;
+  background: #fdf8ec;
+  color: #8a6520;
+  font-size: 10px;
+  word-break: break-word;
+}
+
+.trace-metadata {
+  display: grid;
+  gap: 3px;
+  margin: 7px 0 0;
+  border-top: 1px dashed #e3e1da;
+  padding-top: 7px;
+}
+
+.trace-metadata > div {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.trace-metadata dt {
+  color: #8c8d85;
+  font-size: 9px;
+}
+
+.trace-metadata dd {
+  margin: 0;
+  font-size: 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.trace-empty {
+  margin: 8px 0 0;
+  color: #8c8d85;
+  font-size: 10px;
+}
+
 .snapshot-panel {
   border-top: 1px solid #e1dfd8;
   background: #fbfaf7;
-  padding: 12px max(22px, calc((100% - 880px) / 2));
+  padding: 9px max(22px, calc((100% - 880px) / 2));
 }
 
 .snapshot-heading {
@@ -835,23 +1051,13 @@ textarea:focus {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 9px;
-}
-
-.snapshot-heading h3 {
-  margin: 2px 0 0;
-  font-size: 13px;
-}
-
-.snapshot-heading > span {
-  color: #8b8c84;
-  font-size: 9px;
 }
 
 .snapshot-list {
   display: grid;
   gap: 7px;
-  max-height: 170px;
+  margin-top: 9px;
+  max-height: 150px;
   overflow-y: auto;
 }
 
