@@ -1,10 +1,19 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import type { AppConfig } from "./config.js";
-import { buildCodexArgs, parseCodexEventLine } from "./codex-runner.js";
+import {
+  buildCodexArgs,
+  buildStagePlanPrompt,
+  parseCodexEventLine,
+  parseCodexRuntimeEvent,
+  parseStagePlanOutput,
+} from "./codex-runner.js";
 import { RunCancelledError } from "./errors.js";
 import type {
   AgentRunner,
+  RunnerRuntimeEvent,
+  RunnerPlanRequest,
+  RunnerPlanResult,
   RunUsage,
   RunnerRequest,
   RunnerResult,
@@ -120,6 +129,16 @@ export class ContainerCodexRunner implements AgentRunner {
     return true;
   }
 
+  async plan(request: RunnerPlanRequest): Promise<RunnerPlanResult> {
+    const result = await this.run({
+      agentId: request.agentId,
+      workspacePath: request.workspacePath,
+      prompt: buildStagePlanPrompt(request),
+      threadId: null,
+    });
+    return parseStagePlanOutput(result.output, request.maxStages);
+  }
+
   private removeContainer(active: ActiveContainer): Promise<void> {
     if (!active.termination) {
       active.termination = execFileAsync(
@@ -175,6 +194,14 @@ export class ContainerCodexRunner implements AgentRunner {
     let stdout = "";
     let stderr = "";
     let totalBytes = 0;
+    let eventWrites = Promise.resolve();
+    let notifiedThreadId = request.threadId;
+    const publishEvent = (event: RunnerRuntimeEvent | null) => {
+      if (!event || !request.onEvent) return;
+      eventWrites = eventWrites
+        .then(() => request.onEvent ? request.onEvent(event) : undefined)
+        .catch(() => undefined);
+    };
 
     const consume = (chunk: Buffer, target: "stdout" | "stderr") => {
       totalBytes += chunk.byteLength;
@@ -187,7 +214,14 @@ export class ContainerCodexRunner implements AgentRunner {
         stdout += chunk.toString("utf8");
         const lines = stdout.split(/\r?\n/);
         stdout = lines.pop() ?? "";
-        for (const line of lines) parseCodexEventLine(line, parsed);
+        for (const line of lines) {
+          parseCodexEventLine(line, parsed);
+          publishEvent(parseCodexRuntimeEvent(line));
+          if (parsed.threadId && parsed.threadId !== notifiedThreadId) {
+            notifiedThreadId = parsed.threadId;
+            void request.onThreadId?.(parsed.threadId);
+          }
+        }
       } else {
         stderr += chunk.toString("utf8");
         if (stderr.length > 16_384) stderr = stderr.slice(-16_384);
@@ -208,7 +242,15 @@ export class ContainerCodexRunner implements AgentRunner {
         child.once("error", reject);
         child.once("close", (code) => resolve(code ?? 1));
       });
-      if (stdout.trim()) parseCodexEventLine(stdout.trim(), parsed);
+      if (stdout.trim()) {
+        parseCodexEventLine(stdout.trim(), parsed);
+        publishEvent(parseCodexRuntimeEvent(stdout.trim()));
+        if (parsed.threadId && parsed.threadId !== notifiedThreadId) {
+          notifiedThreadId = parsed.threadId;
+          await request.onThreadId?.(parsed.threadId);
+        }
+      }
+      await eventWrites;
       if (active.cancelled) throw new RunCancelledError();
       if (active.timedOut) {
         throw new Error("Runtime timed out after " + this.config.codexTimeoutMs + " ms");

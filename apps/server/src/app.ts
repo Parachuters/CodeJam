@@ -10,6 +10,10 @@ import type { AgentService } from "./agent-service.js";
 
 const agentIdParams = z.object({ id: z.string().uuid() });
 const runIdParams = z.object({ id: z.string().uuid() });
+const compareSnapshotParams = z.object({
+  leftId: z.string().uuid(),
+  rightId: z.string().uuid(),
+});
 const createAgentBody = z.object({
   name: z.string().trim().min(1).max(80),
   description: z.string().max(500).optional(),
@@ -121,6 +125,11 @@ export async function createApp(
     return { snapshots: service.getSnapshots(id) };
   });
 
+  app.get("/api/agents/:id/execution-history", async (request) => {
+    const { id } = agentIdParams.parse(request.params);
+    return { history: service.getExecutionHistory(id) };
+  });
+
   app.post("/api/agents/:id/messages", async (request, reply) => {
     const { id } = agentIdParams.parse(request.params);
     const body = messageBody.parse(request.body);
@@ -131,6 +140,12 @@ export async function createApp(
   app.get("/api/runs/:id", async (request) => {
     const { id } = runIdParams.parse(request.params);
     return { run: service.getRun(id) };
+  });
+
+  app.get("/api/runs/:id/execution-history", async (request) => {
+    const { id } = runIdParams.parse(request.params);
+    const run = service.getRun(id);
+    return { history: service.getExecutionHistory(run.agentId, id) };
   });
 
   app.get("/api/snapshots/:id/diff", async (request) => {
@@ -146,6 +161,11 @@ export async function createApp(
   app.post("/api/snapshots/:id/fork", async (request) => {
     const { id } = runIdParams.parse(request.params);
     return service.forkFromSnapshot(id);
+  });
+
+  app.get("/api/snapshots/:leftId/compare/:rightId", async (request) => {
+    const { leftId, rightId } = compareSnapshotParams.parse(request.params);
+    return { comparison: await service.compareSnapshots(leftId, rightId) };
   });
 
   if (config.nodeEnv === "production") {

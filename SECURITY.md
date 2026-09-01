@@ -19,6 +19,9 @@ credentials, personal data, or exploit details in an issue.
 - Prompt-triggered command and file execution
 - Ark key available to the server and active Runtime container
 - Ark key stored in Terraform POC state
+- Causal trace metadata is redacted and bounded, but runtime output can still
+  contain sensitive context if secrets are introduced into the workspace
+- Workspace rollback restores files only; it cannot undo external side effects
 
 ## Safe use
 

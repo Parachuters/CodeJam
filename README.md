@@ -1,16 +1,18 @@
 # Volc Agent Launchpad
 
 A minimal Agent platform for three-day middleware hackathons. It provides Agent
-CRUD, a browser Playground, persistent workspaces, and Codex CLI backed by the
-Volcengine Ark Responses API.
+CRUD, a browser Playground, persistent workspaces, causal execution
+checkpoints, and Codex CLI backed by the Volcengine Ark Responses API.
 
 Run it locally with Docker, Colima, or rootless Podman, or deploy it to
 Volcengine ECS.
 
 > [!WARNING]
 > This is a single-user proof of concept. It intentionally has no identity,
-> tracing, audit, or hardened sandbox middleware. Do not use production data or
-> credentials. See [SECURITY.md](SECURITY.md).
+> RBAC, or hardened multi-tenant sandbox middleware. Trace evidence and
+> checkpoint state are redacted and bounded, but this is not production
+> observability. Do not use production data or credentials. See
+> [SECURITY.md](SECURITY.md).
 
 ## Screenshots
 
@@ -27,24 +29,45 @@ Volcengine ECS.
 - React and TypeScript Web UI
 - Agent create, edit, start, stop, delete, and multi-turn chat
 - Fastify control plane with asynchronous Run state
+- Causal execution ledger that correlates runs, runtime evidence, and checkpoints
 - Middleware-native workspace snapshots with rollback, fork, and task checkpoints
+- Stage-first browser timeline for subtask checkpoints, trace evidence, validation status, recovery, and branch comparison
 - Persistent Agent workspaces and Codex sessions
 - Disposable Docker, Colima, or Podman container for each local turn
 - Docker and Terraform deployment paths for Volcengine ECS
 
 ## Selected hackathon track
 
-This repository is extending the Starter Kit with middleware-native workspace
-version control. Instead of asking Agents to call `git` as an external tool, the
-harness creates pre-run, mid-run, and final snapshots for Agent workspaces.
-Agents can request named task checkpoints through the harness channel, while the
-middleware owns storage, diffing, rollback, fork, and resume context.
+This repository extends the Starter Kit with causal execution checkpoints:
+version control for the whole agent execution, not only its files. The control
+plane can decompose the initial user task into ordered subtasks, execute those
+stages sequentially, and place recoverable checkpoints at stage boundaries.
+Instead of asking Agents to call `git` as an external tool, the harness creates
+pre-run, stage, and final checkpoints for Agent workspaces. Every checkpoint is
+linked to the ordered execution events, validation evidence, redacted
+model-visible state, branch lineage, and continuation metadata that produced it.
 
 The lightweight design borrows LangGraph's checkpoint, thread, time-travel, and
 fork concepts without adding LangGraph as a runtime dependency. The value is
 deterministic recovery: users can give Agents more autonomy on long tasks
-because the platform can inspect, revert, fork, and continue from known
-workspace checkpoints.
+because the platform can inspect, revert, fork, compare, and continue from
+known workspace checkpoints.
+
+## Design summary
+
+The backend stores one append-only execution ledger and an optional ordered
+stage plan in the JSON database. Each event has stable Agent, Run, trace,
+event, parent, checkpoint, and stage identifiers, plus status, timing, bounded
+redacted metadata, errors, and usage when the runtime exposes it. Snapshots are
+upgraded into causal checkpoints by recording the trace interval they close,
+verification status, model-visible decision state, stage linkage, and
+continuation mode.
+
+Recovery never deletes later history. Rollback restores files and appends a
+recovery checkpoint on the selected branch; fork restores files, creates a new
+branch ID, and preserves the original branch for comparison. Historical
+recovery starts from a redacted resume bundle when the original Codex thread has
+advanced beyond the checkpoint.
 
 ## Requirements
 
@@ -113,6 +136,12 @@ In the Web UI:
 
 The Agent can write files, run commands, and continue the same Codex session in
 later messages.
+
+To demonstrate causal checkpoints, follow
+[docs/DEMO_CAUSAL_CHECKPOINTS.md](docs/DEMO_CAUSAL_CHECKPOINTS.md). The demo
+shows initial task decomposition, a verified stage checkpoint, an intentionally
+failing stage transition, failure inspection, recovery fork, corrected rerun,
+and branch comparison.
 
 ### 5. Stop and resume
 
@@ -239,10 +268,14 @@ flowchart LR
 ```
 
 The first turn uses `codex exec`; later turns resume the stored Codex thread.
-Deleting an Agent archives its workspace under `workspaces/.deleted/`.
+Deleting an Agent archives its workspace under `workspaces/.deleted/`. During a
+run, Codex JSON stream records are converted into safe execution events,
+planned subtasks are shown as stage checkpoints when available, and checkpoint
+requests are read from `.harness/checkpoints.jsonl`.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for component and extension
-boundaries.
+boundaries and [docs/ARCHITECTURE_ONE_PAGE.md](docs/ARCHITECTURE_ONE_PAGE.md)
+for the judge-facing one-page architecture diagram.
 
 ## Validation
 
@@ -252,9 +285,26 @@ terraform fmt -check -recursive deploy/volcengine
 docker compose config
 ```
 
+The automated server tests cover JSON store migration, trace correlation,
+checkpoint redaction, validation-derived verification, stage orchestration,
+rollback/fork lineage, branch comparison, and API access. The web and server
+TypeScript projects are checked by `npm run typecheck`.
+
+## Limitations
+
+- Single user and single control-plane process.
+- No private chain-of-thought persistence or recovery.
+- Stage plans are model-visible task decompositions and may be unavailable.
+- Trace evidence is best-effort and depends on runtime JSON records.
+- Redaction is defensive but not a replacement for secret-free demo data.
+- Filesystem rollback cannot replay or undo external side effects.
+- Local and ECS containers are POC boundaries, not hardened tenant isolation.
+
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
+- [One-page architecture diagram](docs/ARCHITECTURE_ONE_PAGE.md)
+- [Causal checkpoint demo script](docs/DEMO_CAUSAL_CHECKPOINTS.md)
 - [Local POC](docs/LOCAL_POC.md)
 - [Deployment](docs/DEPLOYMENT.md)
 - [Hackathon extension guide](docs/HACKATHON_EXTENSION_GUIDE.md)

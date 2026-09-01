@@ -855,6 +855,10 @@ textarea:focus {
   overflow-y: auto;
 }
 
+.stage-list {
+  max-height: 280px;
+}
+
 .snapshot-item {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
@@ -864,6 +868,30 @@ textarea:focus {
   border-radius: 8px;
   background: white;
   padding: 8px 9px;
+}
+
+.event-item {
+  grid-template-columns: minmax(0, 260px) minmax(0, 1fr);
+  background: #faf9f5;
+}
+
+.stage-item {
+  grid-template-columns: minmax(0, 1.2fr) minmax(210px, auto) auto;
+}
+
+.stage-item.status-failed {
+  border-color: #e6b8b3;
+  background: #fff7f5;
+}
+
+.stage-item.status-running {
+  border-color: #cbc3f4;
+  background: #fbfaff;
+}
+
+.event-item.status-failed {
+  border-color: #e6b8b3;
+  background: #fff4f2;
 }
 
 .snapshot-main {
@@ -914,6 +942,80 @@ textarea:focus {
   color: #8b641d;
 }
 
+.event-kind {
+  background: #edf0ee;
+  color: #51605a;
+}
+
+.event-validation {
+  background: #e5f2ee;
+  color: #28775a;
+}
+
+.event-command_execution {
+  background: #e7eef6;
+  color: #335f86;
+}
+
+.verification {
+  border-radius: 999px;
+  padding: 3px 7px;
+  font-size: 8px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.verification-verified {
+  color: #277756;
+  background: #dcf2e9;
+}
+
+.verification-unverified {
+  color: #6f7068;
+  background: #eceae3;
+}
+
+.verification-failed {
+  color: #ac4343;
+  background: #f6dfdc;
+}
+
+.event-preview {
+  min-width: 0;
+  overflow: hidden;
+  color: #74756d;
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recovery-guidance {
+  margin: 0 0 8px;
+  border: 1px solid #eddda1;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #fff7d8;
+  color: #6c541b;
+  font-size: 10px;
+}
+
+.run-boundaries {
+  margin: 0 0 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.run-boundaries span {
+  border: 1px solid #e6e3da;
+  border-radius: 999px;
+  padding: 4px 8px;
+  background: #f7f6f1;
+  color: #777870;
+  font-size: 9px;
+  font-weight: 700;
+}
+
 .snapshot-stats,
 .snapshot-actions {
   display: flex;
@@ -955,7 +1057,69 @@ textarea:focus {
   gap: 8px;
 }
 
+.snapshot-diff .decision-state,
+.snapshot-diff .comparison-summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: #666760;
+}
+
 .snapshot-diff code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-details {
+  gap: 8px;
+}
+
+.snapshot-diff .stage-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  grid-template-columns: none;
+}
+
+.snapshot-diff .stage-tabs button {
+  border: 1px solid #dedbd2;
+  border-radius: 7px;
+  min-height: 26px;
+  padding: 0 9px;
+  background: #f7f6f1;
+  color: #55564f;
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: capitalize;
+  cursor: pointer;
+}
+
+.snapshot-diff .stage-tabs button.selected {
+  color: #5640bc;
+  border-color: #c9c0f2;
+  background: #eeeafa;
+}
+
+.snapshot-diff .stage-tab-panel {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: none;
+}
+
+.snapshot-diff .stage-tab-panel p {
+  margin: 0;
+  color: #55564f;
+  line-height: 1.5;
+}
+
+.snapshot-diff .stage-tab-panel > div:not(.decision-state):not(.comparison-summary) {
+  display: grid;
+  grid-template-columns: minmax(0, 130px) 70px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.snapshot-diff .stage-tab-panel > div:not(.decision-state):not(.comparison-summary) span:last-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1146,6 +1310,15 @@ textarea:focus {
 
   .prompt-grid {
     grid-template-columns: 1fr;
+  }
+
+  .stage-item,
+  .snapshot-item {
+    grid-template-columns: 1fr;
+  }
+
+  .snapshot-actions {
+    flex-wrap: wrap;
   }
 }
 

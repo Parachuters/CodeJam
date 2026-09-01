@@ -4,8 +4,12 @@ import type {
   Agent,
   AgentRun,
   AgentSnapshot,
+  ExecutionEvent,
+  ExecutionHistory,
+  ExecutionStage,
   Message,
   SnapshotDiff,
+  SnapshotComparison,
   SystemInfo,
 } from "./types";
 
@@ -42,6 +46,32 @@ function formatSnapshotKind(kind: AgentSnapshot["kind"]): string {
   return kind.replace("_", " ");
 }
 
+function formatEventType(type: string): string {
+  return type.replace("_", " ");
+}
+
+function metadataPreview(metadata: Record<string, unknown>): string {
+  const entries = Object.entries(metadata).filter(([, value]) => value !== null);
+  if (entries.length === 0) return "Evidence unavailable";
+  return entries
+    .slice(0, 3)
+    .map(([key, value]) => key + ": " + String(value))
+    .join(" | ");
+}
+
+type StageDetailTab = "evidence" | "changes" | "state" | "recovery";
+
+function stageDuration(stage: ExecutionStage): string {
+  if (!stage.startedAt || !stage.completedAt) return "Duration unavailable";
+  const duration = Math.max(
+    0,
+    new Date(stage.completedAt).getTime() - new Date(stage.startedAt).getTime(),
+  );
+  return duration < 1000
+    ? duration + " ms"
+    : Math.round(duration / 100) / 10 + " s";
+}
+
 function Spinner() {
   return <span className="spinner" aria-label="Loading" />;
 }
@@ -51,8 +81,12 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [snapshots, setSnapshots] = useState<AgentSnapshot[]>([]);
+  const [history, setHistory] = useState<ExecutionHistory | null>(null);
   const [snapshotDiff, setSnapshotDiff] = useState<SnapshotDiff | null>(null);
+  const [comparison, setComparison] = useState<SnapshotComparison | null>(null);
   const [expandedSnapshotId, setExpandedSnapshotId] = useState<string | null>(null);
+  const [expandedStageId, setExpandedStageId] = useState<string | null>(null);
+  const [stageDetailTab, setStageDetailTab] = useState<StageDetailTab>("evidence");
   const [system, setSystem] = useState<SystemInfo | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -74,6 +108,41 @@ export default function App() {
     [agents, selectedId],
   );
 
+  const timelineEntries = useMemo(
+    () =>
+      history?.entries.slice(-14) ??
+      snapshots.map((snapshot) => ({
+        id: snapshot.id,
+        kind: "checkpoint" as const,
+        sequence: snapshot.traceToSequenceInclusive ?? 0,
+        createdAt: snapshot.createdAt,
+        event: null,
+        checkpoint: snapshot,
+      })),
+    [history, snapshots],
+  );
+  const stageTimeline = useMemo(() => history?.stages ?? [], [history]);
+  const checkpointById = useMemo(
+    () =>
+      new Map(
+        (history?.checkpoints ?? snapshots).map((snapshot) => [snapshot.id, snapshot]),
+      ),
+    [history, snapshots],
+  );
+  const eventById = useMemo(
+    () => new Map((history?.events ?? []).map((event) => [event.id, event])),
+    [history],
+  );
+  const runBoundaryCheckpoints = useMemo(
+    () =>
+      (history?.checkpoints ?? snapshots).filter(
+        (snapshot) =>
+          !snapshot.stageId &&
+          (snapshot.kind === "pre_run" || snapshot.kind === "final"),
+      ),
+    [history, snapshots],
+  );
+
   const refreshAgents = useCallback(async () => {
     const { agents: next } = await api.listAgents();
     setAgents(next);
@@ -92,9 +161,13 @@ export default function App() {
   }, []);
 
   const refreshSnapshots = useCallback(async (agentId: string) => {
-    const result = await api.snapshots(agentId);
+    const [result, historyResult] = await Promise.all([
+      api.snapshots(agentId),
+      api.executionHistory(agentId),
+    ]);
     if (mountedRef.current && selectedIdRef.current === agentId) {
       setSnapshots(result.snapshots);
+      setHistory(historyResult.history);
     }
   }, []);
 
@@ -122,9 +195,11 @@ export default function App() {
     setShowSettings(false);
     setSnapshotDiff(null);
     setExpandedSnapshotId(null);
+    setExpandedStageId(null);
     if (!selectedId) {
       setMessages([]);
       setSnapshots([]);
+      setHistory(null);
       return;
     }
     void Promise.all([
@@ -256,16 +331,116 @@ export default function App() {
     setError(null);
     try {
       if (expandedSnapshotId === snapshot.id) {
-        setExpandedSnapshotId(null);
-        setSnapshotDiff(null);
-        return;
-      }
+      setExpandedSnapshotId(null);
+      setSnapshotDiff(null);
+      setComparison(null);
+      setExpandedStageId(null);
+      return;
+    }
       const result = await api.snapshotDiff(snapshot.id);
       setExpandedSnapshotId(snapshot.id);
+      setExpandedStageId(null);
       setSnapshotDiff(result.diff);
+      setComparison(null);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
+  };
+
+  const compareWithPrevious = async (snapshot: AgentSnapshot) => {
+    setError(null);
+    const ordered = history?.checkpoints ?? snapshots;
+    const index = ordered.findIndex((item) => item.id === snapshot.id);
+    const previous = index > 0 ? ordered[index - 1] : null;
+    if (!previous) return;
+    try {
+      const result = await api.compareSnapshots(previous.id, snapshot.id);
+      setExpandedSnapshotId(snapshot.id);
+      setExpandedStageId(null);
+      setSnapshotDiff(result.comparison.diff);
+      setComparison(result.comparison);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+
+  const eventsForStage = useCallback(
+    (stage: ExecutionStage): ExecutionEvent[] => {
+      if (!history) return [];
+      const explicit = stage.evidenceEventIds
+        .map((id) => eventById.get(id))
+        .filter((event): event is ExecutionEvent => Boolean(event));
+      if (explicit.length > 0) return explicit;
+      return history.events.filter(
+        (event) =>
+          event.stageId === stage.id ||
+          ((stage.traceFromSequenceExclusive ?? -1) < event.sequence &&
+            event.sequence <= (stage.traceToSequenceInclusive ?? Number.MAX_SAFE_INTEGER)),
+      );
+    },
+    [eventById, history],
+  );
+
+  const showStageDetails = async (stage: ExecutionStage) => {
+    setError(null);
+    try {
+      if (expandedStageId === stage.id) {
+        setExpandedStageId(null);
+        setExpandedSnapshotId(null);
+        setSnapshotDiff(null);
+        setComparison(null);
+        return;
+      }
+      const checkpoint = stage.checkpointId
+        ? checkpointById.get(stage.checkpointId) ?? null
+        : null;
+      setExpandedStageId(stage.id);
+      setExpandedSnapshotId(checkpoint?.id ?? null);
+      setComparison(null);
+      setStageDetailTab("evidence");
+      if (checkpoint) {
+        const result = await api.snapshotDiff(checkpoint.id);
+        setSnapshotDiff(result.diff);
+      } else {
+        setSnapshotDiff(null);
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+
+  const compareStageWithPrevious = async (stage: ExecutionStage) => {
+    setError(null);
+    const checkpoint = stage.checkpointId
+      ? checkpointById.get(stage.checkpointId) ?? null
+      : null;
+    if (!checkpoint) return;
+    const previous = [...stageTimeline]
+      .filter((item) => item.order < stage.order && item.checkpointId)
+      .at(-1);
+    const previousCheckpoint = previous?.checkpointId
+      ? checkpointById.get(previous.checkpointId) ?? null
+      : null;
+    if (!previousCheckpoint) return;
+    try {
+      const result = await api.compareSnapshots(previousCheckpoint.id, checkpoint.id);
+      setExpandedStageId(stage.id);
+      setExpandedSnapshotId(checkpoint.id);
+      setStageDetailTab("changes");
+      setSnapshotDiff(result.comparison.diff);
+      setComparison(result.comparison);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+
+  const resumeFromCheckpoint = (snapshot: AgentSnapshot | null) => {
+    if (!snapshot) return;
+    setPrompt(
+      snapshot.continuation.resumePrompt ??
+        snapshot.decisionState?.nextAction ??
+        "Resume from checkpoint " + snapshot.id,
+    );
   };
 
   const rollbackSnapshot = async (snapshot: AgentSnapshot) => {
@@ -632,17 +807,234 @@ export default function App() {
                 <div ref={messageEnd} />
               </div>
 
-              {snapshots.length > 0 && (
-                <section className="snapshot-panel" aria-label="Workspace snapshots">
+              {(stageTimeline.length > 0 || timelineEntries.length > 0) && (
+                <section className="snapshot-panel" aria-label="Execution timeline">
                   <div className="snapshot-heading">
                     <div>
-                      <span className="eyebrow">Middleware snapshots</span>
-                      <h3>Workspace timeline</h3>
+                      <span className="eyebrow">
+                        {stageTimeline.length > 0 ? "Subtask checkpoints" : "Causal checkpoints"}
+                      </span>
+                      <h3>
+                        {stageTimeline.length > 0 ? "Execution stages" : "Execution timeline"}
+                      </h3>
                     </div>
-                    <span>{snapshots.length} snapshots</span>
+                    <span>
+                      {stageTimeline.length > 0
+                        ? stageTimeline.length + " stages"
+                        : (history?.entries.length ?? snapshots.length) + " entries"}
+                    </span>
                   </div>
-                  <div className="snapshot-list">
-                    {snapshots.slice(-8).map((snapshot) => (
+                  {history?.recoveryRecommendation.message && (
+                    <div className="recovery-guidance">
+                      {history.recoveryRecommendation.message}
+                    </div>
+                  )}
+                  {stageTimeline.length > 0 && runBoundaryCheckpoints.length > 0 && (
+                    <div className="run-boundaries">
+                      {runBoundaryCheckpoints.map((snapshot) => (
+                        <span key={snapshot.id}>
+                          {formatSnapshotKind(snapshot.kind)}: {snapshot.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className={"snapshot-list " + (stageTimeline.length > 0 ? "stage-list" : "")}>
+                    {stageTimeline.length > 0 ? (
+                      stageTimeline.map((stage) => {
+                        const checkpoint = stage.checkpointId
+                          ? checkpointById.get(stage.checkpointId) ?? null
+                          : null;
+                        const stageEvents = eventsForStage(stage);
+                        const hasPreviousCheckpoint = stageTimeline.some(
+                          (item) => item.order < stage.order && item.checkpointId,
+                        );
+                        return (
+                          <article
+                            className={"snapshot-item stage-item status-" + stage.status}
+                            key={stage.id}
+                          >
+                            <div className="snapshot-main">
+                              <span className="snapshot-kind kind-checkpoint">
+                                Stage {stage.order}
+                              </span>
+                              <strong>{stage.title}</strong>
+                              <span>{stage.status}</span>
+                              <span className={"verification verification-" + stage.verificationStatus}>
+                                {stage.verificationStatus}
+                              </span>
+                            </div>
+                            <div className="snapshot-stats">
+                              <span>
+                                {checkpoint
+                                  ? checkpoint.diffSummary.noFileChanges
+                                    ? "No file changes"
+                                    : checkpoint.diffSummary.changedFiles + " files"
+                                  : "Checkpoint pending"}
+                              </span>
+                              {checkpoint && (
+                                <>
+                                  <span>+{checkpoint.diffSummary.additions}</span>
+                                  <span>-{checkpoint.diffSummary.deletions}</span>
+                                </>
+                              )}
+                              <span>{stageDuration(stage)}</span>
+                            </div>
+                            <div className="snapshot-actions">
+                              <button type="button" onClick={() => void showStageDetails(stage)}>
+                                {expandedStageId === stage.id ? "Hide" : "Inspect"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void compareStageWithPrevious(stage)}
+                                disabled={!checkpoint || !hasPreviousCheckpoint}
+                              >
+                                Compare
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!checkpoint || busy || selected.status === "busy"}
+                                onClick={() => checkpoint && void rollbackSnapshot(checkpoint)}
+                              >
+                                Rollback
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!checkpoint || busy || selected.status === "busy"}
+                                onClick={() => checkpoint && void forkSnapshot(checkpoint)}
+                              >
+                                Fork
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!checkpoint || selected.status === "busy"}
+                                onClick={() => resumeFromCheckpoint(checkpoint)}
+                              >
+                                Resume
+                              </button>
+                            </div>
+                            {expandedStageId === stage.id && (
+                              <div className="snapshot-diff stage-details">
+                                <div className="stage-tabs" role="tablist" aria-label="Stage details">
+                                  {(["evidence", "changes", "state", "recovery"] as StageDetailTab[]).map((tab) => (
+                                    <button
+                                      key={tab}
+                                      type="button"
+                                      className={stageDetailTab === tab ? "selected" : ""}
+                                      onClick={() => setStageDetailTab(tab)}
+                                    >
+                                      {tab}
+                                    </button>
+                                  ))}
+                                </div>
+                                {stageDetailTab === "evidence" && (
+                                  <div className="stage-tab-panel">
+                                    <p>{stage.goal}</p>
+                                    {stageEvents.length === 0 ? (
+                                      <span>Evidence unavailable for this stage.</span>
+                                    ) : (
+                                      stageEvents.slice(0, 8).map((event) => (
+                                        <div key={event.id}>
+                                          <code>{formatEventType(event.type)}</code>
+                                          <span>{event.status}</span>
+                                          <span>
+                                            {event.error ?? metadataPreview(event.metadata)}
+                                          </span>
+                                        </div>
+                                      ))
+                                    )}
+                                  </div>
+                                )}
+                                {stageDetailTab === "changes" && (
+                                  <div className="stage-tab-panel">
+                                    {comparison && (
+                                      <div className="comparison-summary">
+                                        <span>
+                                          Ancestor: {comparison.commonAncestorSnapshotId ?? "none"}
+                                        </span>
+                                        <span>
+                                          {comparison.leftVerificationStatus} {"->"} {comparison.rightVerificationStatus}
+                                        </span>
+                                      </div>
+                                    )}
+                                    {!checkpoint ? (
+                                      <span>Checkpoint pending for this stage.</span>
+                                    ) : snapshotDiff?.files.length === 0 ? (
+                                      <span>No file changes in this stage checkpoint.</span>
+                                    ) : (
+                                      snapshotDiff?.files.slice(0, 8).map((file) => (
+                                        <div key={file.path}>
+                                          <code>{file.path}</code>
+                                          <span>{file.status}</span>
+                                          <span>
+                                            +{file.additions} / -{file.deletions}
+                                          </span>
+                                        </div>
+                                      ))
+                                    )}
+                                  </div>
+                                )}
+                                {stageDetailTab === "state" && (
+                                  <div className="stage-tab-panel">
+                                    <div className="decision-state">
+                                      <span>Goal: {checkpoint?.decisionState?.goal ?? stage.goal}</span>
+                                      <span>
+                                        Next: {checkpoint?.decisionState?.nextAction ?? "Unavailable"}
+                                      </span>
+                                    </div>
+                                    <span>
+                                      Checkpoint intent: {stage.checkpointIntent}
+                                    </span>
+                                    {stage.unavailable.length > 0 && (
+                                      <span>Unavailable: {stage.unavailable.join(", ")}</span>
+                                    )}
+                                  </div>
+                                )}
+                                {stageDetailTab === "recovery" && (
+                                  <div className="stage-tab-panel">
+                                    <div className="comparison-summary">
+                                      <span>
+                                        Checkpoint: {checkpoint?.label ?? "pending"}
+                                      </span>
+                                      <span>
+                                        Branch: {checkpoint?.branchId ?? stage.branchId}
+                                      </span>
+                                    </div>
+                                    <span>
+                                      {stage.status === "failed"
+                                        ? "The failure occurred in or after this stage transition."
+                                        : checkpoint?.continuation.reason ?? "Recovery context unavailable."}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </article>
+                        );
+                      })
+                    ) : (
+                    timelineEntries.map((entry) => {
+                      if (entry.event && !entry.checkpoint) {
+                        return (
+                          <article
+                            className={"snapshot-item event-item status-" + entry.event.status}
+                            key={entry.id}
+                          >
+                            <div className="snapshot-main">
+                              <span className={"snapshot-kind event-kind event-" + entry.event.type}>
+                                {formatEventType(entry.event.type)}
+                              </span>
+                              <strong>{entry.event.status}</strong>
+                              <span>#{entry.event.sequence}</span>
+                            </div>
+                            <div className="event-preview">
+                              {entry.event.error ?? metadataPreview(entry.event.metadata)}
+                            </div>
+                          </article>
+                        );
+                      }
+                      const snapshot = entry.checkpoint;
+                      if (!snapshot) return null;
+                      return (
                       <article className="snapshot-item" key={snapshot.id}>
                         <div className="snapshot-main">
                           <span className={"snapshot-kind kind-" + snapshot.kind}>
@@ -650,6 +1042,9 @@ export default function App() {
                           </span>
                           <strong>{snapshot.label}</strong>
                           <span>{formatTime(snapshot.createdAt)}</span>
+                          <span className={"verification verification-" + snapshot.verificationStatus}>
+                            {snapshot.verificationStatus}
+                          </span>
                         </div>
                         <div className="snapshot-stats">
                           <span>
@@ -663,6 +1058,13 @@ export default function App() {
                         <div className="snapshot-actions">
                           <button type="button" onClick={() => void showSnapshotDiff(snapshot)}>
                             Diff
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void compareWithPrevious(snapshot)}
+                            disabled={(history?.checkpoints ?? snapshots)[0]?.id === snapshot.id}
+                          >
+                            Compare
                           </button>
                           <button
                             type="button"
@@ -681,6 +1083,24 @@ export default function App() {
                         </div>
                         {expandedSnapshotId === snapshot.id && snapshotDiff && (
                           <div className="snapshot-diff">
+                            {comparison && (
+                              <div className="comparison-summary">
+                                <span>
+                                  Ancestor: {comparison.commonAncestorSnapshotId ?? "none"}
+                                </span>
+                                <span>
+                                  {comparison.leftVerificationStatus} {"->"} {comparison.rightVerificationStatus}
+                                </span>
+                              </div>
+                            )}
+                            {snapshot.decisionState && (
+                              <div className="decision-state">
+                                <span>Goal: {snapshot.decisionState.goal ?? "Unavailable"}</span>
+                                <span>
+                                  Next: {snapshot.decisionState.nextAction ?? "Unavailable"}
+                                </span>
+                              </div>
+                            )}
                             {snapshotDiff.files.length === 0 ? (
                               <span>No file changes in this snapshot.</span>
                             ) : (
@@ -697,7 +1117,9 @@ export default function App() {
                           </div>
                         )}
                       </article>
-                    ))}
+                      );
+                    })
+                    )}
                   </div>
                 </section>
               )}

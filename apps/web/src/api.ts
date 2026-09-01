@@ -2,8 +2,10 @@ import type {
   Agent,
   AgentRun,
   AgentSnapshot,
+  ExecutionHistory,
   Message,
   SnapshotDiff,
+  SnapshotComparison,
   SystemInfo,
 } from "./types";
 
@@ -78,6 +80,10 @@ export const api = {
     request<{ runs: AgentRun[] }>("/api/agents/" + id + "/runs"),
   snapshots: (id: string) =>
     request<{ snapshots: AgentSnapshot[] }>("/api/agents/" + id + "/snapshots"),
+  executionHistory: (id: string) =>
+    request<{ history: ExecutionHistory }>(
+      "/api/agents/" + id + "/execution-history",
+    ),
   sendMessage: (id: string, content: string) =>
     request<{ run: AgentRun; message: Message }>(
       "/api/agents/" + id + "/messages",
@@ -97,4 +103,8 @@ export const api = {
     request<{ snapshot: AgentSnapshot }>("/api/snapshots/" + id + "/fork", {
       method: "POST",
     }),
+  compareSnapshots: (leftId: string, rightId: string) =>
+    request<{ comparison: SnapshotComparison }>(
+      "/api/snapshots/" + leftId + "/compare/" + rightId,
+    ),
 };

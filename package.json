@@ -2,7 +2,7 @@
   "name": "volc-agent-launchpad",
   "version": "1.0.0",
   "private": true,
-  "description": "A middleware-free Agent platform starter kit running Codex CLI locally or on Volcengine ECS.",
+  "description": "An Agent middleware proof of concept with causal execution checkpoints.",
   "type": "module",
   "workspaces": [
     "apps/*"
@@ -15,7 +15,8 @@
     "build": "npm run build -w @launchpad/web && npm run build -w @launchpad/server",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test -w @launchpad/server",
-    "check": "npm run typecheck && npm run test && npm run build",
+    "secretcheck": "node ./scripts/check-secrets.mjs",
+    "check": "npm run secretcheck && npm run typecheck && npm run test && npm run build",
     "poc": "node ./scripts/start-local-poc.mjs",
     "start": "npm run start -w @launchpad/server"
   },

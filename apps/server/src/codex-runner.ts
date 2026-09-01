@@ -5,6 +5,10 @@ import type { AppConfig } from "./config.js";
 import { RunCancelledError } from "./errors.js";
 import type {
   AgentRunner,
+  RunnerRuntimeEvent,
+  RunPlanStageInput,
+  RunnerPlanRequest,
+  RunnerPlanResult,
   RunUsage,
   RunnerRequest,
   RunnerResult,
@@ -39,6 +43,62 @@ export function buildCodexArgs(
     args.push(request.prompt);
   }
   return args;
+}
+
+export function buildStagePlanPrompt(request: RunnerPlanRequest): string {
+  return [
+    "Create a concise model-visible execution plan for this coding task.",
+    "Return only JSON with this exact shape:",
+    '{"stages":[{"title":"short title","goal":"observable subtask goal","checkpointIntent":"why to snapshot here"}]}',
+    "Rules:",
+    "- Use 1 to " + request.maxStages + " stages.",
+    "- Keep titles under 100 characters.",
+    "- Keep goals and checkpointIntent under 500 characters.",
+    "- Do not include private reasoning, hidden chain-of-thought, secrets, or markdown fences.",
+    "- Do not edit files or run commands.",
+    "",
+    request.instructions ? "Agent instructions:\n" + request.instructions : "",
+    "",
+    "User task:\n" + request.prompt,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function parseStagePlanOutput(
+  output: string,
+  maxStages: number,
+): RunnerPlanResult {
+  const parsed = JSON.parse(extractJsonObject(output)) as Record<string, unknown>;
+  const stages = Array.isArray(parsed.stages) ? parsed.stages : [];
+  const normalized: RunPlanStageInput[] = stages
+    .slice(0, maxStages)
+    .map((stage) => (stage && typeof stage === "object" ? stage as Record<string, unknown> : null))
+    .filter((stage): stage is Record<string, unknown> => Boolean(stage))
+    .map((stage) => ({
+      title: typeof stage.title === "string" ? stage.title.trim() : "",
+      goal: typeof stage.goal === "string" ? stage.goal.trim() : "",
+      checkpointIntent:
+        typeof stage.checkpointIntent === "string"
+          ? stage.checkpointIntent.trim()
+          : "",
+    }))
+    .filter((stage) => stage.title && stage.goal && stage.checkpointIntent);
+  if (normalized.length === 0 || stages.length > maxStages) {
+    throw new Error("Codex returned an invalid stage plan");
+  }
+  return { stages: normalized };
+}
+
+function extractJsonObject(output: string): string {
+  const fenced = output.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced?.[1] ?? output;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error("Stage plan output did not contain JSON");
+  }
+  return candidate.slice(start, end + 1);
 }
 
 export function parseCodexEventLine(line: string, parsed: ParsedEvents): void {
@@ -86,6 +146,110 @@ export function parseCodexEventLine(line: string, parsed: ParsedEvents): void {
   }
 }
 
+export function parseCodexRuntimeEvent(line: string): RunnerRuntimeEvent | null {
+  let event: Record<string, unknown>;
+  try {
+    event = JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  if (event.type === "thread.started" && typeof event.thread_id === "string") {
+    return {
+      type: "orchestration",
+      status: "completed",
+      metadata: { runtimeType: event.type, threadId: event.thread_id },
+    };
+  }
+
+  if (event.type === "item.started" || event.type === "item.completed") {
+    const item =
+      event.item && typeof event.item === "object"
+        ? (event.item as Record<string, unknown>)
+        : {};
+    const itemType = typeof item.type === "string" ? item.type : "unknown";
+    const base = {
+      runtimeType: event.type,
+      itemType,
+      id: typeof item.id === "string" ? item.id : null,
+    };
+    if (/command|tool|exec|shell/.test(itemType)) {
+      return {
+        type: "command_execution",
+        status: event.type === "item.started" ? "started" : "completed",
+        metadata: {
+          ...base,
+          command:
+            typeof item.command === "string"
+              ? item.command
+              : typeof item.name === "string"
+                ? item.name
+                : null,
+        },
+      };
+    }
+    if (itemType === "agent_message") {
+      return {
+        type: "model_activity",
+        status: "completed",
+        metadata: {
+          ...base,
+          summary: typeof item.text === "string" ? item.text : null,
+        },
+      };
+    }
+    return {
+      type: "model_activity",
+      status: event.type === "item.started" ? "started" : "completed",
+      metadata: base,
+    };
+  }
+
+  if (event.type === "turn.completed" && event.usage && typeof event.usage === "object") {
+    const usage = event.usage as Record<string, unknown>;
+    return {
+      type: "model_activity",
+      status: "completed",
+      metadata: { runtimeType: event.type },
+      usage: {
+        ...(typeof usage.input_tokens === "number"
+          ? { inputTokens: usage.input_tokens }
+          : {}),
+        ...(typeof usage.cached_input_tokens === "number"
+          ? { cachedInputTokens: usage.cached_input_tokens }
+          : {}),
+        ...(typeof usage.output_tokens === "number"
+          ? { outputTokens: usage.output_tokens }
+          : {}),
+      },
+    };
+  }
+
+  if (event.type === "error") {
+    const message =
+      typeof event.message === "string"
+        ? event.message
+        : typeof event.error === "string"
+          ? event.error
+          : "Codex reported an unknown error";
+    return {
+      type: "orchestration",
+      status: "failed",
+      metadata: { runtimeType: event.type },
+      error: message,
+    };
+  }
+
+  if (typeof event.type === "string") {
+    return {
+      type: "model_activity",
+      status: "unavailable",
+      metadata: { runtimeType: event.type },
+    };
+  }
+  return null;
+}
+
 export class CodexRunner implements AgentRunner {
   private readonly active = new Map<
     string,
@@ -124,6 +288,16 @@ export class CodexRunner implements AgentRunner {
     return true;
   }
 
+  async plan(request: RunnerPlanRequest): Promise<RunnerPlanResult> {
+    const result = await this.run({
+      agentId: request.agentId,
+      workspacePath: request.workspacePath,
+      prompt: buildStagePlanPrompt(request),
+      threadId: null,
+    });
+    return parseStagePlanOutput(result.output, request.maxStages);
+  }
+
   async run(request: RunnerRequest): Promise<RunnerResult> {
     if (this.active.has(request.agentId)) {
       throw new Error("Agent already has an active Codex process");
@@ -158,6 +332,14 @@ export class CodexRunner implements AgentRunner {
     let stdout = "";
     let stderr = "";
     let totalBytes = 0;
+    let eventWrites = Promise.resolve();
+    let notifiedThreadId = request.threadId;
+    const publishEvent = (event: RunnerRuntimeEvent | null) => {
+      if (!event || !request.onEvent) return;
+      eventWrites = eventWrites
+        .then(() => request.onEvent ? request.onEvent(event) : undefined)
+        .catch(() => undefined);
+    };
 
     const consume = (chunk: Buffer, target: "stdout" | "stderr") => {
       totalBytes += chunk.byteLength;
@@ -172,6 +354,11 @@ export class CodexRunner implements AgentRunner {
         stdout = lines.pop() ?? "";
         for (const line of lines) {
           parseCodexEventLine(line, parsed);
+          publishEvent(parseCodexRuntimeEvent(line));
+          if (parsed.threadId && parsed.threadId !== notifiedThreadId) {
+            notifiedThreadId = parsed.threadId;
+            void request.onThreadId?.(parsed.threadId);
+          }
         }
       } else {
         stderr += chunk.toString("utf8");
@@ -197,7 +384,13 @@ export class CodexRunner implements AgentRunner {
       });
       if (stdout.trim()) {
         parseCodexEventLine(stdout.trim(), parsed);
+        publishEvent(parseCodexRuntimeEvent(stdout.trim()));
+        if (parsed.threadId && parsed.threadId !== notifiedThreadId) {
+          notifiedThreadId = parsed.threadId;
+          await request.onThreadId?.(parsed.threadId);
+        }
       }
+      await eventWrites;
       if (active.cancelled) {
         throw new RunCancelledError();
       }

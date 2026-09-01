@@ -19,6 +19,11 @@ ARK_API_KEY=your-ark-api-key ARK_MODEL=ep-your-endpoint-id npm run poc
 Open <http://localhost:3000>. Press `Ctrl+C` to stop the server and remove this
 instance's remaining Runtime containers.
 
+The Playground execution timeline shows ordered subtask stages with checkpoint
+actions when the runtime returns a safe plan. If planning is unavailable, the
+same run still records causal checkpoints and falls back to the raw
+event/checkpoint history.
+
 Force an engine with `CONTAINER_ENGINE=docker` or
 `CONTAINER_ENGINE=podman`. Colima uses the Docker CLI.
 

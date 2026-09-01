@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildCodexArgs, parseCodexEventLine } from "./codex-runner.js";
+import {
+  buildCodexArgs,
+  buildStagePlanPrompt,
+  parseCodexEventLine,
+  parseCodexRuntimeEvent,
+  parseStagePlanOutput,
+} from "./codex-runner.js";
 
 describe("Codex runner protocol", () => {
   it("builds a new-session invocation", () => {
@@ -69,5 +75,56 @@ describe("Codex runner protocol", () => {
     expect(parsed.threadId).toBe("thread-123");
     expect(parsed.messages).toEqual(["Done."]);
     expect(parsed.usage).toEqual({ inputTokens: 10, outputTokens: 4 });
+  });
+
+  it("maps Codex JSON records to safe execution events", () => {
+    expect(
+      parseCodexRuntimeEvent(
+        JSON.stringify({
+          type: "item.completed",
+          item: { type: "agent_message", text: "Done with token=secret" },
+        }),
+      ),
+    ).toMatchObject({
+      type: "model_activity",
+      status: "completed",
+      metadata: { summary: "Done with token=secret" },
+    });
+    expect(
+      parseCodexRuntimeEvent(
+        JSON.stringify({ type: "error", message: "validation failed" }),
+      ),
+    ).toMatchObject({ type: "orchestration", status: "failed" });
+  });
+
+  it("builds and parses bounded stage planning prompts", () => {
+    const prompt = buildStagePlanPrompt({
+      agentId: "agent",
+      workspacePath: "/tmp/workspace",
+      prompt: "Build a todo app",
+      instructions: "Use tests",
+      maxStages: 4,
+    });
+    expect(prompt).toContain("Return only JSON");
+    expect(prompt).toContain("Use 1 to 4 stages");
+    expect(prompt).toContain("Do not include private reasoning");
+
+    expect(
+      parseStagePlanOutput(
+        '```json\n{"stages":[{"title":"Scaffold","goal":"Create files","checkpointIntent":"Recover starter files"}]}\n```',
+        4,
+      ),
+    ).toEqual({
+      stages: [
+        {
+          title: "Scaffold",
+          goal: "Create files",
+          checkpointIntent: "Recover starter files",
+        },
+      ],
+    });
+    expect(() =>
+      parseStagePlanOutput('{"stages":[{"title":"","goal":"","checkpointIntent":""}]}', 4),
+    ).toThrow("invalid stage plan");
   });
 });

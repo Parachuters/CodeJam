@@ -6,11 +6,18 @@ import { AgentService } from "./agent-service.js";
 import { loadConfig } from "./config.js";
 import { SnapshotManager } from "./snapshot-manager.js";
 import { JsonStore } from "./store.js";
-import type { AgentRunner, RunnerRequest, RunnerResult } from "./types.js";
+import type {
+  AgentRunner,
+  RunnerPlanRequest,
+  RunnerPlanResult,
+  RunnerRequest,
+  RunnerResult,
+} from "./types.js";
 import { WorkspaceManager } from "./workspace.js";
 
 class FakeRunner implements AgentRunner {
   async run(request: RunnerRequest): Promise<RunnerResult> {
+    await request.onThreadId?.(request.threadId ?? "fake-thread");
     return {
       output: "Completed: " + request.prompt,
       threadId: request.threadId ?? "fake-thread",
@@ -20,6 +27,56 @@ class FakeRunner implements AgentRunner {
   async cancel(): Promise<boolean> {
     return false;
   }
+  async isAvailable(): Promise<boolean> {
+    return true;
+  }
+}
+
+class PlanningRunner implements AgentRunner {
+  readonly prompts: string[] = [];
+  activeRuns = 0;
+  maxConcurrentRuns = 0;
+
+  constructor(
+    private readonly planResult: RunnerPlanResult,
+    private readonly runHandler?: (request: RunnerRequest, index: number) => Promise<RunnerResult>,
+  ) {}
+
+  async plan(request: RunnerPlanRequest): Promise<RunnerPlanResult> {
+    expect(request.maxStages).toBe(8);
+    return this.planResult;
+  }
+
+  async run(request: RunnerRequest): Promise<RunnerResult> {
+    this.activeRuns += 1;
+    this.maxConcurrentRuns = Math.max(this.maxConcurrentRuns, this.activeRuns);
+    const index = this.prompts.push(request.prompt);
+    try {
+      if (this.runHandler) return await this.runHandler(request, index);
+      await writeFile(
+        path.join(request.workspacePath, "stage-" + index + ".txt"),
+        "stage " + index + "\n",
+      );
+      await request.onEvent?.({
+        type: "validation",
+        status: "completed",
+        metadata: { command: "npm test stage-" + index, result: "pass" },
+      });
+      await request.onThreadId?.("thread-stage-" + index);
+      return {
+        output: "stage " + index + " done",
+        threadId: "thread-stage-" + index,
+        usage: { inputTokens: index, outputTokens: index + 1 },
+      };
+    } finally {
+      this.activeRuns -= 1;
+    }
+  }
+
+  async cancel(): Promise<boolean> {
+    return false;
+  }
+
   async isAvailable(): Promise<boolean> {
     return true;
   }
@@ -166,6 +223,15 @@ describe("Agent lifecycle", () => {
           JSON.stringify({
             label: "backend complete",
             reason: "API route and service wiring finished",
+            state: {
+              goal: "make a checkpoint",
+              completed: ["API route and service wiring finished"],
+              decisions: ["Use the harness JSONL channel"],
+              evidence: ["api.ts was written"],
+              assumptions: [],
+              unresolved: [],
+              nextAction: "finish the run",
+            },
           }) + "\n",
         );
         await new Promise((resolve) => setTimeout(resolve, 700));
@@ -183,6 +249,310 @@ describe("Agent lifecycle", () => {
     expect(snapshots.find((snapshot) => snapshot.kind === "checkpoint")?.label).toBe(
       "backend complete",
     );
+    expect(
+      snapshots.find((snapshot) => snapshot.kind === "checkpoint")?.decisionState
+        ?.nextAction,
+    ).toBe("finish the run");
+  });
+
+  it("correlates validation evidence, failure recovery, and branch comparison", async () => {
+    const service = await makeService({
+      run: async (request) => {
+        await request.onThreadId?.("thread-before-failure");
+        await writeFile(path.join(request.workspacePath, "app.test.ts"), "pass\n");
+        await request.onEvent?.({
+          type: "validation",
+          status: "completed",
+          metadata: { command: "npm test", result: "pass" },
+        });
+        await appendFile(
+          request.checkpointFilePath ?? "",
+          JSON.stringify({
+            label: "tests green",
+            reason: "Known-good implementation with passing validation",
+            state: {
+              goal: "create failing transition",
+              completed: ["Wrote a passing test fixture"],
+              decisions: ["Checkpoint after tests pass"],
+              evidence: ["npm test passed"],
+              assumptions: [],
+              unresolved: [],
+              nextAction: "introduce the failure",
+            },
+          }) + "\n",
+        );
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        await writeFile(path.join(request.workspacePath, "app.test.ts"), "fail\n");
+        await request.onEvent?.({
+          type: "validation",
+          status: "failed",
+          metadata: { command: "npm test", result: "fail" },
+          error: "expected true to be false",
+        });
+        throw new Error("tests failed");
+      },
+      cancel: async () => false,
+      isAvailable: async () => true,
+    });
+    const agent = await service.createAgent({ name: "Causal" });
+    const { run } = await service.sendMessage(agent.id, "create failing transition");
+
+    await expect.poll(() => service.getRun(run.id).status).toBe("failed");
+    const history = service.getExecutionHistory(agent.id);
+    const verified = history.checkpoints.find(
+      (snapshot) => snapshot.label === "tests green",
+    );
+    const failed = history.checkpoints.at(-1);
+
+    expect(history.events.map((event) => event.traceId)).toContain("trace-" + run.id);
+    expect(verified?.verificationStatus).toBe("verified");
+    expect(failed?.verificationStatus).toBe("failed");
+    expect(history.recoveryRecommendation.lastVerifiedCheckpointId).toBe(verified?.id);
+    expect(history.recoveryRecommendation.failingEventId).toBeTruthy();
+
+    const rollback = await service.rollbackToSnapshot(verified!.id);
+    expect(rollback.snapshot.continuation.mode).toBe("fresh_seeded_thread");
+    expect(service.getSnapshots(agent.id).at(-1)?.kind).toBe("rollback");
+
+    const fork = await service.forkFromSnapshot(verified!.id);
+    const comparison = await service.compareSnapshots(verified!.id, fork.snapshot.id);
+    expect(comparison.commonAncestorSnapshotId).toBe(verified?.id);
+    expect(comparison.diff.summary.noFileChanges).toBe(true);
+  });
+
+  it("falls back to the existing run flow when a safe stage plan is unavailable", async () => {
+    const runner = new PlanningRunner({ stages: [] });
+    const service = await makeService(runner);
+    const agent = await service.createAgent({ name: "Fallback" });
+    const { run } = await service.sendMessage(agent.id, "single pass");
+
+    await expect.poll(() => service.getRun(run.id).status).toBe("completed");
+    const history = service.getExecutionHistory(agent.id, run.id);
+    expect(service.getRun(run.id).stagePlanStatus).toBe("unavailable");
+    expect(history.stagePlanStatus).toBe("unavailable");
+    expect(history.stages).toEqual([]);
+    expect(runner.prompts).toEqual(["single pass"]);
+  });
+
+  it("normalizes, redacts, caps, and de-duplicates stage plans", async () => {
+    const service = await makeService(
+      new PlanningRunner({
+        stages: [
+          {
+            title: "Build API token=test-key",
+            goal: "Create endpoint with Bearer abc123",
+            checkpointIntent: "API checkpoint",
+          },
+          {
+            title: "Build API token=test-key",
+            goal: "Wire client",
+            checkpointIntent: "Client checkpoint",
+          },
+        ],
+      }),
+    );
+    const agent = await service.createAgent({ name: "Planner" });
+    const { run } = await service.sendMessage(agent.id, "make stages");
+
+    await expect.poll(() => service.getRun(run.id).status).toBe("completed");
+    const stages = service.getExecutionHistory(agent.id, run.id).stages;
+    expect(stages.map((stage) => stage.title)).toEqual([
+      "Build API token=[REDACTED]",
+      "Build API token=[REDACTED] 2",
+    ]);
+    expect(stages[0]?.goal).toBe("Create endpoint with Bearer [REDACTED]");
+  });
+
+  it("executes planned stages sequentially and checkpoints each boundary", async () => {
+    const runner = new PlanningRunner({
+      stages: [
+        {
+          title: "Scaffold",
+          goal: "Create starter files",
+          checkpointIntent: "Scaffold checkpoint",
+        },
+        {
+          title: "Validate",
+          goal: "Run validation",
+          checkpointIntent: "Validation checkpoint",
+        },
+      ],
+    });
+    const service = await makeService(runner);
+    const agent = await service.createAgent({ name: "Stages" });
+    const { run } = await service.sendMessage(agent.id, "build in stages");
+
+    await expect.poll(() => service.getRun(run.id).status).toBe("completed");
+    const history = service.getExecutionHistory(agent.id, run.id);
+    expect(runner.maxConcurrentRuns).toBe(1);
+    expect(runner.prompts).toHaveLength(2);
+    expect(runner.prompts[0]).toContain("Current planned stage 1: Scaffold");
+    expect(runner.prompts[0]).toContain("Do not continue into later planned stages.");
+    expect(runner.prompts[1]).toContain("Previous stage summaries:");
+    expect(history.stagePlanStatus).toBe("planned");
+    expect(history.stages.map((stage) => stage.status)).toEqual([
+      "completed",
+      "completed",
+    ]);
+    expect(history.stages.every((stage) => stage.checkpointId)).toBe(true);
+    expect(history.stages[0]?.evidenceSummary.join(" ")).toContain("validation");
+    expect(history.checkpoints.filter((snapshot) => snapshot.stageId)).toHaveLength(2);
+    expect(service.getRun(run.id).usage).toEqual({
+      inputTokens: 3,
+      cachedInputTokens: 0,
+      outputTokens: 5,
+    });
+  });
+
+  it("stops automatic progression after a failed stage and leaves later stages pending", async () => {
+    const runner = new PlanningRunner(
+      {
+        stages: [
+          { title: "Good", goal: "pass", checkpointIntent: "good checkpoint" },
+          { title: "Bad", goal: "fail", checkpointIntent: "bad checkpoint" },
+          { title: "Later", goal: "must not run", checkpointIntent: "later checkpoint" },
+        ],
+      },
+      async (request, index) => {
+        if (index === 2) {
+          await request.onEvent?.({
+            type: "validation",
+            status: "failed",
+            metadata: { command: "npm test", result: "fail" },
+            error: "stage failed",
+          });
+          throw new Error("stage failed");
+        }
+        await writeFile(path.join(request.workspacePath, "good.txt"), "ok\n");
+        return { output: "good", threadId: "thread-good", usage: null };
+      },
+    );
+    const service = await makeService(runner);
+    const agent = await service.createAgent({ name: "Failure" });
+    const { run } = await service.sendMessage(agent.id, "fail second stage");
+
+    await expect.poll(() => service.getRun(run.id).status).toBe("failed");
+    const history = service.getExecutionHistory(agent.id, run.id);
+    expect(runner.prompts).toHaveLength(2);
+    expect(history.stages.map((stage) => stage.status)).toEqual([
+      "completed",
+      "failed",
+      "pending",
+    ]);
+    expect(history.recoveryRecommendation.failingEventId).toBeTruthy();
+    expect(history.checkpoints.at(-1)?.stageId).toBe(history.stages[1]?.id);
+  });
+
+  it("preserves stage recovery metadata across fork and comparison", async () => {
+    const service = await makeService(
+      new PlanningRunner({
+        stages: [
+          { title: "Checkpointed", goal: "write file", checkpointIntent: "stage done" },
+        ],
+      }),
+    );
+    const agent = await service.createAgent({ name: "Stage recovery" });
+    const { run } = await service.sendMessage(agent.id, "recoverable stage");
+
+    await expect.poll(() => service.getRun(run.id).status).toBe("completed");
+    const stage = service.getExecutionHistory(agent.id, run.id).stages[0];
+    const fork = await service.forkFromSnapshot(stage!.checkpointId!);
+    const comparison = await service.compareSnapshots(stage!.checkpointId!, fork.snapshot.id);
+
+    expect(fork.snapshot.stageId).toBe(stage?.id);
+    expect(comparison.stageComparison.leftStageStatus).toBe("completed");
+    expect(comparison.stageComparison.rightStageStatus).toBe("completed");
+    expect(comparison.stageComparison.leftDurationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("runs a planned failure, recovers from the verified stage, reruns corrected work, and compares branches", async () => {
+    const runner: AgentRunner = {
+      plan: async (request) => ({
+        stages: request.prompt.includes("fix")
+          ? [
+              {
+                title: "Correct failure",
+                goal: "Fix and validate the failed test",
+                checkpointIntent: "Corrected checkpoint",
+              },
+            ]
+          : [
+              {
+                title: "Known good",
+                goal: "Create passing baseline",
+                checkpointIntent: "Recoverable passing checkpoint",
+              },
+              {
+                title: "Failing change",
+                goal: "Introduce and detect failure",
+                checkpointIntent: "Failed checkpoint",
+              },
+            ],
+      }),
+      run: async (request) => {
+        if (request.prompt.includes("Current planned stage 2: Failing change")) {
+          await writeFile(path.join(request.workspacePath, "app.test.ts"), "fail\n");
+          await request.onEvent?.({
+            type: "validation",
+            status: "failed",
+            metadata: { command: "npm test", result: "fail" },
+            error: "test failed",
+          });
+          throw new Error("test failed");
+        }
+        if (request.prompt.includes("Current planned stage 1: Known good")) {
+          await writeFile(path.join(request.workspacePath, "app.test.ts"), "pass\n");
+          await request.onEvent?.({
+            type: "validation",
+            status: "completed",
+            metadata: { command: "npm test", result: "pass" },
+          });
+          await request.onThreadId?.("thread-good");
+          return { output: "known good", threadId: "thread-good", usage: null };
+        }
+        await writeFile(path.join(request.workspacePath, "app.test.ts"), "pass-fixed\n");
+        await request.onEvent?.({
+          type: "validation",
+          status: "completed",
+          metadata: { command: "npm test", result: "pass" },
+        });
+        await request.onThreadId?.("thread-fixed");
+        return { output: "fixed", threadId: "thread-fixed", usage: null };
+      },
+      cancel: async () => false,
+      isAvailable: async () => true,
+    };
+    const service = await makeService(runner);
+    const agent = await service.createAgent({ name: "End to end stages" });
+    const failedRun = await service.sendMessage(agent.id, "build then fail");
+
+    await expect.poll(() => service.getRun(failedRun.run.id).status).toBe("failed");
+    const failedHistory = service.getExecutionHistory(agent.id, failedRun.run.id);
+    const verifiedStage = failedHistory.stages[0];
+    const failedStage = failedHistory.stages[1];
+    expect(verifiedStage?.verificationStatus).toBe("verified");
+    expect(failedStage?.status).toBe("failed");
+    expect(failedHistory.recoveryRecommendation.lastVerifiedCheckpointId).toBe(
+      verifiedStage?.checkpointId,
+    );
+
+    const fork = await service.forkFromSnapshot(verifiedStage!.checkpointId!);
+    expect(fork.snapshot.kind).toBe("fork");
+
+    const fixedRun = await service.sendMessage(agent.id, "fix failure");
+    await expect.poll(() => service.getRun(fixedRun.run.id).status).toBe("completed");
+    const fixedStage = service.getExecutionHistory(agent.id, fixedRun.run.id).stages[0];
+    expect(fixedStage?.status).toBe("completed");
+    expect(fixedStage?.verificationStatus).toBe("verified");
+
+    const comparison = await service.compareSnapshots(
+      failedStage!.checkpointId!,
+      fixedStage!.checkpointId!,
+    );
+    expect(comparison.commonAncestorSnapshotId).toBe(verifiedStage?.checkpointId);
+    expect(comparison.stageComparison.leftStageStatus).toBe("failed");
+    expect(comparison.stageComparison.rightStageStatus).toBe("completed");
+    expect(comparison.diff.summary.changedFiles).toBeGreaterThan(0);
   });
 
   it("rolls back workspace files and restores the snapshot thread pointer", async () => {

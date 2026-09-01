@@ -5,6 +5,9 @@ import type { AgentService } from "./agent-service.js";
 
 const service = {
   listAgents: () => [],
+  getRun: (id: string) => ({ id, agentId: "00000000-0000-4000-8000-000000000001" }),
+  getExecutionHistory: () => ({ entries: [], events: [], checkpoints: [] }),
+  compareSnapshots: async () => ({ leftSnapshotId: "", rightSnapshotId: "" }),
   systemInfo: async () => ({}),
 } as unknown as AgentService;
 
@@ -43,6 +46,24 @@ describe("HTTP boundary", () => {
       payload: JSON.stringify({ name: "x".repeat(1_100_000) }),
     });
     expect(oversized.statusCode).toBe(413);
+    await app.close();
+  });
+
+  it("exposes causal history and snapshot comparison endpoints", async () => {
+    const app = await createApp(loadConfig({ NODE_ENV: "test" }), service);
+    const history = await app.inject({
+      method: "GET",
+      url: "/api/agents/00000000-0000-4000-8000-000000000001/execution-history",
+    });
+    expect(history.statusCode).toBe(200);
+
+    const comparison = await app.inject({
+      method: "GET",
+      url:
+        "/api/snapshots/00000000-0000-4000-8000-000000000002/compare/" +
+        "00000000-0000-4000-8000-000000000003",
+    });
+    expect(comparison.statusCode).toBe(200);
     await app.close();
   });
 });
